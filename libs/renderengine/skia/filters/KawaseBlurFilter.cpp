@@ -108,17 +108,51 @@ sk_sp<SkImage> KawaseBlurFilter::generateTemporaryImage(SkiaGpuContext* context,
             input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear, blurMatrix);
     blurBuilder.uniform("in_blurOffset") = radiusByPasses * kInputScale;
 
-    sk_sp<SkSurface> surface = context->createRenderTarget(scaledInfo);
+    const bool useSurfaceCache =
+            context->getBackend_onlyUseForCriticalWorkarounds() ==
+                    RenderEngine::SkiaBackend::Ganesh &&
+            !context->isAbandonedOrDeviceLost();
+    const bool isProtected = context->supportsProtectedContent();
+    GrRecordingContext* recCtx = useSurfaceCache ? context->grDirectContext().get() : nullptr;
+
+    sk_sp<SkSurface> surface;
+    sk_sp<SkSurface> surfaceTwo;
+    if (useSurfaceCache && recCtx != nullptr) {
+        std::lock_guard<std::mutex> lock(mCacheMutex);
+        for (auto it = mSurfaceCache.begin(); it != mSurfaceCache.end();) {
+            if (it->isProtected == isProtected && it->recordingContext != recCtx) {
+                it = mSurfaceCache.erase(it);
+                continue;
+            }
+            if (it->isProtected == isProtected && it->recordingContext == recCtx &&
+                it->info == scaledInfo) {
+                surface = std::move(it->primary);
+                surfaceTwo = std::move(it->secondary);
+                mSurfaceCache.erase(it);
+                break;
+            }
+            ++it;
+        }
+        if (surface && surface->recordingContext() != recCtx) {
+            surface.reset();
+            surfaceTwo.reset();
+        }
+    }
+
+    if (!surface) {
+        surface = context->createRenderTarget(scaledInfo);
+    }
     LOG_ALWAYS_FATAL_IF(!surface, "%s: Failed to create surface for blurring!", __func__);
     sk_sp<SkImage> tmpBlur = makeImage(surface.get(), &blurBuilder);
 
     // And now we'll build our chain of scaled blur stages. If there is more than one pass,
     // create a second surface and ping pong between them.
-    sk_sp<SkSurface> surfaceTwo;
     if (numberOfPasses <= 1) {
         LOG_ALWAYS_FATAL_IF(tmpBlur == nullptr, "%s: tmpBlur is null", __func__);
     } else {
-        surfaceTwo = surface->makeSurface(scaledInfo);
+        if (!surfaceTwo || surfaceTwo->recordingContext() != surface->recordingContext()) {
+            surfaceTwo = surface->makeSurface(scaledInfo);
+        }
         LOG_ALWAYS_FATAL_IF(!surfaceTwo, "%s: Failed to create second blur surface!", __func__);
 
         for (auto i = 1; i < numberOfPasses; i++) {
@@ -130,6 +164,15 @@ sk_sp<SkImage> KawaseBlurFilter::generateTemporaryImage(SkiaGpuContext* context,
             using std::swap;
             swap(surface, surfaceTwo);
         }
+    }
+
+    if (useSurfaceCache && recCtx != nullptr && surface) {
+        std::lock_guard<std::mutex> lock(mCacheMutex);
+        while (mSurfaceCache.size() >= kMaxCachedSurfacePairs) {
+            mSurfaceCache.erase(mSurfaceCache.begin());
+        }
+        mSurfaceCache.push_back(
+                {recCtx, isProtected, scaledInfo, std::move(surface), std::move(surfaceTwo)});
     }
 
     return tmpBlur;

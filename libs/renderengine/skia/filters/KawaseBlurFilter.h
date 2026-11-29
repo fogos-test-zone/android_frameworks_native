@@ -17,6 +17,11 @@
 #pragma once
 
 #include "BlurFilter.h"
+
+#include <mutex>
+#include <vector>
+
+class GrRecordingContext;
 #include <SkCanvas.h>
 #include <SkImage.h>
 #include <SkRuntimeEffect.h>
@@ -49,7 +54,19 @@ public:
                                           const SkRect& blurRect) const override;
 
 private:
+    struct CachedSurfacePair {
+        GrRecordingContext* recordingContext = nullptr;
+        bool isProtected = false;
+        SkImageInfo info;
+        sk_sp<SkSurface> primary;
+        sk_sp<SkSurface> secondary;
+    };
+
+    static constexpr size_t kMaxCachedSurfacePairs = 6;
+
     sk_sp<SkRuntimeEffect> mBlurEffect;
+    mutable std::mutex mCacheMutex;
+    mutable std::vector<CachedSurfacePair> mSurfaceCache;
 };
 
 } // namespace skia
