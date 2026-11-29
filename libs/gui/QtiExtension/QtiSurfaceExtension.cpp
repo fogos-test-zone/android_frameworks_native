@@ -89,7 +89,7 @@ void QtiSurfaceExtension::qtiSetBufferDequeueDuration(std::string layerName,
         return;
     }
 
-    if (!isGame(layerName) || !mEnableOptimalRefreshRate) {
+    if (!mEnableOptimalRefreshRate || !isGame(layerName)) {
         return;
     }
 
@@ -143,10 +143,16 @@ bool QtiSurfaceExtension::isGame(std::string layerName) {
 
     mQtiLayerName = layerName;
     mQtiIsGame = false;
-    sp<IServiceManager> sm = defaultServiceManager();
-    sPerfService = sm->checkService(String16("vendor.perfservice"));
+    static sp<IBinder> sCachedPerfService = []() -> sp<IBinder> {
+        sp<IServiceManager> sm = defaultServiceManager();
+        sp<IBinder> service = sm ? sm->checkService(String16("vendor.perfservice")) : nullptr;
+        if (service == nullptr) {
+            ALOGW("Cannot find perfservice; disabling per-surface perfservice lookups");
+        }
+        return service;
+    }();
+    sPerfService = sCachedPerfService;
     if (sPerfService == nullptr) {
-        ALOGE("Cannot find perfservice");
         return false;
     }
     String16 ifName = sPerfService->getInterfaceDescriptor();
